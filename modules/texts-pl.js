@@ -162,6 +162,7 @@ export const POLISH_TEXTS = {
   "Add this food to every dog's bowl": 'Dodaj tę karmę do miski każdego psa',
   'Add&sync': 'Dodaj wszystkim',
   'Saved as a plan named {0} – first food in the bowl': 'Zostanie zapisany jako plan „{0} – pierwsza karma w misce”',
+  'Saved as a plan named after the first food in the bowl': 'Zostanie zapisany jako plan nazwany od pierwszej karmy w misce',
   'Save bowl': 'Zapisz miskę',
   "Clear {0}'s bowl": 'Opróżnij miskę – {0}',
   'Clear bowl': 'Opróżnij miskę',

@@ -166,6 +166,7 @@ export const CZECH_TEXTS = {
   "Add this food to every dog's bowl": 'Přidat toto krmivo do misky každého psa',
   'Add&sync': 'Přidat všem',
   'Saved as a plan named {0} – first food in the bowl': 'Uloží se jako plán „{0} – první krmivo v misce“',
+  'Saved as a plan named after the first food in the bowl': 'Uloží se jako plán pojmenovaný podle prvního krmiva v misce',
   'Save bowl': 'Uložit misku',
   "Clear {0}'s bowl": 'Vyprázdnit misku – {0}',
   'Clear bowl': 'Vyprázdnit misku',
