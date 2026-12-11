@@ -273,6 +273,15 @@ export function dogHouseTables() {
 }
 
 const houseKey = (dogHouseId, key) => `${dogHouseId}:${key}`;
+// Reads a stored JSON list of ids; anything else gives an empty list.
+const parseIdList = value => {
+  try {
+    const list = JSON.parse(value || '[]');
+    return Array.isArray(list) ? list.filter(id => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+};
 
 // The oldest dog house, or a new one called "My dog house" when there is none yet.
 export async function firstDogHouseId(connection) {
@@ -476,7 +485,10 @@ function cleanState(state) {
         };
       }) : null,
     selectedDog: text(state.selectedDog, 255),
-    autoSync: state.autoSync === true
+    autoSync: state.autoSync === true,
+    extraFiber: Array.isArray(state.extraFiber)
+      ? [...new Set(state.extraFiber.filter(id => typeof id === 'string' && id).map(id => text(id, 80)))].slice(0, 500)
+      : []
   };
 }
 
@@ -520,8 +532,8 @@ export async function replaceState(dogHouseId, rawState, baseRevision = null) {
     for (const table of ['saved_plan_items', 'saved_plans', 'weight_history', 'meal_items', 'dogs', 'foods']) {
       await connection.query(`DELETE FROM \`${table}\` WHERE dog_house_id = ?`, [dogHouseId]);
     }
-    await connection.query('DELETE FROM app_settings WHERE setting_key IN (?, ?)',
-      [houseKey(dogHouseId, 'selectedDog'), houseKey(dogHouseId, 'autoSync')]);
+    await connection.query('DELETE FROM app_settings WHERE setting_key IN (?, ?, ?)',
+      [houseKey(dogHouseId, 'selectedDog'), houseKey(dogHouseId, 'autoSync'), houseKey(dogHouseId, 'extraFiber')]);
 
     for (const dog of state.dogs) {
       await connection.query(
@@ -594,6 +606,13 @@ export async function replaceState(dogHouseId, rawState, baseRevision = null) {
       await connection.query(
         "INSERT INTO app_settings (setting_key, setting_value) VALUES (?, '1')",
         [houseKey(dogHouseId, 'autoSync')]
+      );
+    }
+    // The dogs whose bowl is marked "With extra fiber" in the Meal planner, as a JSON list of dog ids.
+    if (state.extraFiber.length) {
+      await connection.query(
+        'INSERT INTO app_settings (setting_key, setting_value) VALUES (?, ?)',
+        [houseKey(dogHouseId, 'extraFiber'), JSON.stringify(state.extraFiber)]
       );
     }
     await connection.query(
@@ -676,8 +695,8 @@ export async function readState(dogHouseId) {
       connection.query('SELECT * FROM meal_items WHERE dog_house_id = ? ORDER BY dog_id, position', house),
       connection.query('SELECT * FROM saved_plans WHERE dog_house_id = ? ORDER BY name', house),
       connection.query('SELECT * FROM saved_plan_items WHERE dog_house_id = ? ORDER BY plan_id, position', house),
-      connection.query('SELECT setting_key, setting_value FROM app_settings WHERE setting_key IN (?, ?, ?, ?)',
-        ['selectedDog', 'autoSync', 'hasApplicationState', 'stateRevision'].map(key => houseKey(dogHouseId, key))),
+      connection.query('SELECT setting_key, setting_value FROM app_settings WHERE setting_key IN (?, ?, ?, ?, ?)',
+        ['selectedDog', 'autoSync', 'extraFiber', 'hasApplicationState', 'stateRevision'].map(key => houseKey(dogHouseId, key))),
       connection.query('SELECT * FROM weight_history WHERE dog_house_id = ? ORDER BY recorded_at', house),
       connection.query('SELECT * FROM calendar_events WHERE dog_house_id = ? ORDER BY `starts_at`', house)
     ]);
@@ -720,6 +739,7 @@ export async function readState(dogHouseId) {
       })),
       selectedDog: settings.find(setting => setting.setting_key === 'selectedDog')?.setting_value || '',
       autoSync: settings.find(setting => setting.setting_key === 'autoSync')?.setting_value === '1',
+      extraFiber: parseIdList(settings.find(setting => setting.setting_key === 'extraFiber')?.setting_value),
       revision: Number(settings.find(setting => setting.setting_key === 'stateRevision')?.setting_value) || 0
     };
   } finally {
