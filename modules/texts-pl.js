@@ -170,6 +170,7 @@ export const POLISH_TEXTS = {
   "Copy {0}'s bowl to the other dogs": 'Skopiuj miskę – {0} pozostałym psom',
   'Sync bowl': 'Synchronizuj miskę',
   'With extra fiber': 'Z dodatkowym błonnikiem',
+  'Bowl': 'Miska',
   'Yes': 'Tak',
   'No': 'Nie',
   'Auto-sync On': 'Auto-synchronizacja wł.',

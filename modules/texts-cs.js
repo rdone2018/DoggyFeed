@@ -174,6 +174,7 @@ export const CZECH_TEXTS = {
   "Copy {0}'s bowl to the other dogs": 'Zkopírovat misku – {0} ostatním psům',
   'Sync bowl': 'Synchronizovat misku',
   'With extra fiber': 'S přidanou vlákninou',
+  'Bowl': 'Miska',
   'Yes': 'Ano',
   'No': 'Ne',
   'Auto-sync On': 'Auto-synchronizace zap.',

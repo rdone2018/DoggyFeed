@@ -126,9 +126,10 @@ export function buildBackupZip(data, createdAt = new Date()) {
     {
       name: 'Served bowls',
       columns: ['Served', 'Dog', 'Plan', 'Meals per day', 'Target (kcal)', 'Energy (kcal)', 'Protein (g)', 'Fat (g)', 'Fiber (g)',
-        'Served bowl ID', 'Dog ID'],
+        'With extra fiber', 'Served bowl ID', 'Dog ID'],
       rows: served.map(meal => [dateTime(meal.served_at), meal.dog_name, meal.plan_name, number(meal.meals_per_day),
-        number(meal.target_kcal), number(meal.kcal), number(meal.protein), number(meal.fat), number(meal.fiber), meal.id, meal.dog_id])
+        number(meal.target_kcal), number(meal.kcal), number(meal.protein), number(meal.fat), number(meal.fiber),
+        meal.extra_fiber === null || meal.extra_fiber === undefined ? '' : Number(meal.extra_fiber) === 1 ? 'Yes' : 'No', meal.id, meal.dog_id])
     },
     {
       name: 'Served bowl foods',

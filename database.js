@@ -253,6 +253,7 @@ const laterColumns = [
   ['foods', 'stock', 'DECIMAL(10,2) NULL'],
   ['saved_plans', 'dog_id', 'VARCHAR(80) NULL'],
   ['served_meals', 'plan_name', 'VARCHAR(120) NULL'],
+  ['served_meals', 'extra_fiber', 'TINYINT(1) NULL'],
   ['weight_history', 'daily_energy', 'DECIMAL(10,2) NULL'],
   ['weight_history', 'daily_energy_custom', 'TINYINT(1) NULL'],
   ['calendar_events', 'reminder_kind', 'VARCHAR(10) NULL'],

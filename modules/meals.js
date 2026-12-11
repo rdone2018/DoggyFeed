@@ -41,13 +41,13 @@ export async function recordServedMeal(dogHouseId, meal) {
   try {
     await connection.beginTransaction();
     await connection.query(
-      `INSERT INTO served_meals (id, dog_house_id, dog_id, dog_name, served_at, plan_name, meals_per_day, target_kcal, kcal, protein, fat, fiber)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO served_meals (id, dog_house_id, dog_id, dog_name, served_at, plan_name, meals_per_day, target_kcal, kcal, protein, fat, fiber, extra_fiber)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [id, dogHouseId, servedText(meal.dogId, 80), servedText(meal.dogName || 'Dog', 100),
         Number.isNaN(servedAt.getTime()) ? new Date() : servedAt, servedText(meal.planName, 120) || null,
         Number(meal.mealsPerDay) > 0 ? Math.round(Number(meal.mealsPerDay)) : null,
         Number(meal.targetKcal) > 0 ? servedAmount(meal.targetKcal) : null,
-        total('kcal'), total('protein'), total('fat'), total('fiber')]
+        total('kcal'), total('protein'), total('fat'), total('fiber'), meal.extraFiber === true ? 1 : 0]
     );
     for (const [position, item] of items.entries()) {
       await connection.query(
@@ -161,6 +161,7 @@ export async function getServedMeals(dogHouseId, dogId, from, to) {
       mealsPerDay: meal.meals_per_day === null ? null : Number(meal.meals_per_day),
       targetKcal: meal.target_kcal === null ? null : Number(meal.target_kcal),
       kcal: Number(meal.kcal), protein: Number(meal.protein), fat: Number(meal.fat), fiber: Number(meal.fiber),
+      extraFiber: Number(meal.extra_fiber) === 1,
       items: items.get(meal.id) || []
     }));
   } finally {
