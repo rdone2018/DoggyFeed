@@ -3,7 +3,7 @@ import { getConnection } from '../database.js';
 
 // Backup of one dog house: a ZIP file with DoggyFeed backup.xlsx, which holds all its data on one sheet per kind
 // of record, and a Photos folder with the dog house photo, the dog photos and the food pictures stored in the
-// database. Each sheet row names its picture's path in the ZIP. Passwords and sign-in sessions are never included.
+// database, and a Vet records folder with the files attached to vet visits. Each sheet row names its file's path in the ZIP. Passwords and sign-in sessions are never included.
 // The Excel and ZIP files are written here, so DoggyFeed needs no extra packages for them.
 
 // Reads everything of the dog house, limited to that dog house's rows.
@@ -11,7 +11,7 @@ export async function readBackupData(dogHouseId) {
   const connection = await getConnection();
   try {
     const house = [dogHouseId];
-    const [[dogHouse], users, dogs, foods, mealItems, plans, planItems, weights, events, served, servedItems] = await Promise.all([
+    const [[dogHouse], users, dogs, foods, mealItems, plans, planItems, weights, events, served, servedItems, vetRecords, vetFiles] = await Promise.all([
       connection.query('SELECT name, contact, email, `country`, photo, created_at FROM dog_house WHERE id = ?', house),
       connection.query('SELECT username, is_admin, is_guest, created_at FROM users WHERE dog_house_id = ? ORDER BY username', house),
       connection.query('SELECT * FROM dogs WHERE dog_house_id = ? ORDER BY name', house),
@@ -22,14 +22,16 @@ export async function readBackupData(dogHouseId) {
       connection.query('SELECT * FROM weight_history WHERE dog_house_id = ? ORDER BY dog_id, recorded_at', house),
       connection.query('SELECT * FROM calendar_events WHERE dog_house_id = ? ORDER BY `starts_at`', house),
       connection.query('SELECT * FROM served_meals WHERE dog_house_id = ? ORDER BY served_at', house),
-      connection.query('SELECT * FROM served_meal_items WHERE dog_house_id = ? ORDER BY served_meal_id, position', house)
+      connection.query('SELECT * FROM served_meal_items WHERE dog_house_id = ? ORDER BY served_meal_id, position', house),
+      connection.query('SELECT * FROM vet_records WHERE dog_house_id = ? ORDER BY dog_id, visit_date', house),
+      connection.query('SELECT * FROM vet_attachments WHERE dog_house_id = ? ORDER BY record_id, uploaded_at', house)
     ]);
     if (!dogHouse) {
       const error = new Error('This dog house was not found.');
       error.statusCode = 404;
       throw error;
     }
-    return { dogHouse, users, dogs, foods, mealItems, plans, planItems, weights, events, served, servedItems };
+    return { dogHouse, users, dogs, foods, mealItems, plans, planItems, weights, events, served, servedItems, vetRecords, vetFiles };
   } finally {
     connection.release();
   }
@@ -42,7 +44,7 @@ export function backupFileName(houseName, date = new Date()) {
 
 // Builds the backup ZIP from readBackupData's records.
 export function buildBackupZip(data, createdAt = new Date()) {
-  const { dogHouse, users, dogs, foods, mealItems, plans, planItems, weights, events, served, servedItems } = data;
+  const { dogHouse, users, dogs, foods, mealItems, plans, planItems, weights, events, served, servedItems, vetRecords = [], vetFiles = [] } = data;
   const files = [];
   const usedPaths = new Set();
   // Stores a data: picture under Photos/<folder>/<name>.<type> and returns its path, '' when there is no picture,
@@ -59,6 +61,28 @@ export function buildBackupZip(data, createdAt = new Date()) {
     files.push({ path: filePath, data: Buffer.from(match[2], 'base64'), compress: false });
     return filePath;
   };
+
+  // Stores a vet record's file under Vet records/<dog>/<visit date> <file name> and returns its path.
+  const addVetFile = (dog, date, file) => {
+    const name = safeName(file.file_name) || 'Attachment';
+    const dot = name.lastIndexOf('.');
+    const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+    const base = `Vet records/${safeName(dog) || 'Dog'}/${date} ${stem}`;
+    let filePath = `${base}${extension}`;
+    for (let number = 2; usedPaths.has(filePath.toLowerCase()); number++) filePath = `${base} (${number})${extension}`;
+    usedPaths.add(filePath.toLowerCase());
+    files.push({ path: filePath, data: Buffer.from(file.data), compress: true });
+    return filePath;
+  };
+  const jsonList = value => {
+    try {
+      const list = JSON.parse(value || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  };
+  const repeatText = treatment => ({ daily: 'every day', weekly: 'every week', custom: `every ${treatment.repeatDays} days` })[treatment.repeat] || '';
 
   const dogNames = new Map(dogs.map(dog => [dog.id, dog.name]));
   const foodNames = new Map(foods.map(food => [food.id, food.name]));
@@ -118,10 +142,10 @@ export function buildBackupZip(data, createdAt = new Date()) {
     {
       name: 'Calendar',
       columns: ['Description', 'Dog', 'Start', 'Duration (minutes)', 'Location', 'Link', 'Repeat', 'Repeat every (days)',
-        'Reminder', 'Reminder days before', 'Dog ID'],
+        'Repeat until', 'Reminder', 'Reminder days before', 'Dog ID'],
       rows: events.map(event => [event.description, event.dog_id ? dogName(event.dog_id) : 'All dogs', dateTime(event.starts_at),
         number(event.duration_minutes), event.location, event.url, event.repeat_kind, number(event.repeat_days),
-        event.reminder_kind, number(event.reminder_days), event.dog_id])
+        event.repeat_until || '', event.reminder_kind, number(event.reminder_days), event.dog_id])
     },
     {
       name: 'Served bowls',
@@ -143,6 +167,19 @@ export function buildBackupZip(data, createdAt = new Date()) {
       })
     }
   ];
+
+  sheets.push({
+    name: 'Vet records',
+    columns: ['Visit date', 'Dog', 'Clinic or vet', 'Findings', 'Treatments', 'Notes', 'Files', 'Vet record ID', 'Dog ID'],
+    rows: vetRecords.map(record => [record.visit_date, dogName(record.dog_id), record.clinic || '',
+      jsonList(record.findings).join('\n'),
+      jsonList(record.treatments).map(treatment => [treatment.name, treatment.details,
+        treatment.start ? `from ${String(treatment.start).replace('T', ' ')}` : '', repeatText(treatment),
+        treatment.until ? `until ${treatment.until}` : ''].filter(Boolean).join(', ')).join('\n'),
+      record.notes || '',
+      vetFiles.filter(file => file.record_id === record.id).map(file => addVetFile(dogName(record.dog_id), record.visit_date, file)).join('\n'),
+      record.id, record.dog_id])
+  });
 
   files.unshift({ path: 'DoggyFeed backup.xlsx', data: buildWorkbook(sheets), compress: false });
   return buildZip(files, createdAt);

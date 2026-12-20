@@ -14,6 +14,7 @@ import * as languagesModule from './modules/languages.js';
 import * as countriesModule from './modules/countries.js';
 import * as webFoodSearch from './modules/web-food-search.js';
 import * as backupModule from './modules/backup.js';
+import * as vetModule from './modules/vet.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const maxBodyBytes = 20 * 1024 * 1024;
@@ -547,7 +548,7 @@ const server = http.createServer(async (request, response) => {
   // Everything below reads or changes a dog house's data, so it needs a signed-in user. It only ever reaches the
   // data of that user's dog house.
   const needsSession = pathname === '/api/state' || pathname === '/api/state/revision' ||
-    pathname.startsWith('/api/pictures/') || pathname === '/api/global-foods' || pathname === '/api/global-foods/export' || pathname === '/api/web-foods' || pathname === '/api/web-foods/picture' || pathname === '/api/served-meals' || pathname.startsWith('/api/served-meals/') || pathname === '/api/backup';
+    pathname.startsWith('/api/pictures/') || pathname === '/api/global-foods' || pathname === '/api/global-foods/export' || pathname === '/api/web-foods' || pathname === '/api/web-foods/picture' || pathname === '/api/served-meals' || pathname.startsWith('/api/served-meals/') || pathname === '/api/backup' || pathname === '/api/vet-attachments' || pathname.startsWith('/api/vet-attachments/');
   const isConnectionTest = pathname === '/api/state' && request.method === 'POST' &&
     new URL(request.url, 'http://localhost').searchParams.get('connectionTest') === '1';
   let session = null;
@@ -606,6 +607,51 @@ const server = http.createServer(async (request, response) => {
       console.log(`Backup of ${session.house.name} downloaded by ${session.user.username} (${Math.round(zip.length / 1024)} KB)`);
     } catch (error) {
       sendRouteError(request, response, error, 'Unable to create the backup');
+    }
+    return;
+  }
+
+  // Files attached to vet records: upload (the record must be saved first), open and delete. Guests may only open them.
+  if (pathname === '/api/vet-attachments' && request.method === 'POST') {
+    try {
+      const body = await readRequestJson(request, Math.ceil(vetModule.MAX_ATTACHMENT_BYTES * 4 / 3) + 64 * 1024);
+      const file = await vetModule.addAttachment(dogHouseId, body || {});
+      console.log(`Vet file ${file.name} (${Math.round(file.size / 1024)} KB) added by ${session.user.username}.`);
+      sendJson(response, 201, { saved: true, file });
+    } catch (error) {
+      sendRouteError(request, response, error, 'Unable to add the file');
+    }
+    return;
+  }
+  const vetFileMatch = /^\/api\/vet-attachments\/([^/]+)(\/delete)?$/.exec(pathname);
+  if (vetFileMatch && request.method === 'GET' && !vetFileMatch[2]) {
+    try {
+      const file = await vetModule.readAttachment(dogHouseId, decodeURIComponent(vetFileMatch[1]));
+      if (!file) {
+        sendJson(response, 404, { error: 'This file was not found.' });
+        return;
+      }
+      // Pictures open with no permission to run anything; PDF files and downloads are left to the browser.
+      if (file.type.startsWith('image/')) response.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+      response.writeHead(200, {
+        'Content-Type': file.type,
+        'Content-Length': file.data.length,
+        'Content-Disposition': `${file.inline ? 'inline' : 'attachment'}; filename="${file.name.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '')}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      response.end(file.data);
+    } catch (error) {
+      sendRouteError(request, response, error, 'Unable to read the file');
+    }
+    return;
+  }
+  if (vetFileMatch && request.method === 'POST' && vetFileMatch[2]) {
+    try {
+      const deleted = await vetModule.deleteAttachment(dogHouseId, decodeURIComponent(vetFileMatch[1]));
+      sendJson(response, deleted ? 200 : 404, deleted ? { deleted: true } : { error: 'This file was not found.' });
+    } catch (error) {
+      sendRouteError(request, response, error, 'Unable to delete the file');
     }
     return;
   }

@@ -232,6 +232,31 @@ const schema = [
     fat DECIMAL(10,2) NOT NULL DEFAULT 0,
     fiber DECIMAL(10,2) NOT NULL DEFAULT 0,
     PRIMARY KEY (served_meal_id, position)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  // Veterinary records: one row per vet visit. findings is a JSON list of texts, treatments a JSON list of
+  // { id, name, details, start, repeat, repeatDays, until, eventId }; each treatment with a start has a calendar event.
+  `CREATE TABLE IF NOT EXISTS vet_records (
+    id VARCHAR(80) NOT NULL PRIMARY KEY,
+    dog_house_id VARCHAR(80) NULL,
+    dog_id VARCHAR(80) NOT NULL,
+    visit_date VARCHAR(10) NOT NULL,
+    clinic VARCHAR(200) NULL,
+    findings TEXT NULL,
+    treatments TEXT NULL,
+    notes TEXT NULL,
+    INDEX vet_records_dog (dog_house_id, dog_id, visit_date)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  // Files attached to vet records. They are uploaded one by one and are not part of the data every save replaces.
+  `CREATE TABLE IF NOT EXISTS vet_attachments (
+    id VARCHAR(80) NOT NULL PRIMARY KEY,
+    dog_house_id VARCHAR(80) NULL,
+    record_id VARCHAR(80) NOT NULL,
+    file_name VARCHAR(200) NOT NULL,
+    mime_type VARCHAR(100) NOT NULL,
+    size_bytes INT NOT NULL,
+    data LONGBLOB NOT NULL,
+    uploaded_at DATETIME(3) NOT NULL,
+    INDEX vet_attachments_record (record_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 ];
 
@@ -258,6 +283,7 @@ const laterColumns = [
   ['weight_history', 'daily_energy_custom', 'TINYINT(1) NULL'],
   ['calendar_events', 'reminder_kind', 'VARCHAR(10) NULL'],
   ['calendar_events', 'reminder_days', 'INT NULL'],
+  ['calendar_events', 'repeat_until', 'VARCHAR(10) NULL'],
   ['meal_items', 'auto_fill', 'TINYINT(1) NOT NULL DEFAULT 0'],
   ['saved_plan_items', 'auto_fill', 'TINYINT(1) NOT NULL DEFAULT 0'],
   ...dogHouseTables().map(table => [table, 'dog_house_id', 'VARCHAR(80) NULL']),
@@ -270,10 +296,19 @@ const laterColumns = [
 // Tables whose rows belong to a dog house.
 export function dogHouseTables() {
   return ['dogs', 'foods', 'meal_items', 'saved_plans', 'saved_plan_items', 'weight_history', 'calendar_events',
-    'served_meals', 'served_meal_items'];
+    'served_meals', 'served_meal_items', 'vet_records', 'vet_attachments'];
 }
 
 const houseKey = (dogHouseId, key) => `${dogHouseId}:${key}`;
+// Reads a stored JSON list (of findings or treatments); anything else gives an empty list.
+const parseJsonList = value => {
+  try {
+    const list = JSON.parse(value || '[]');
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+};
 // Reads a stored JSON list of ids; anything else gives an empty list.
 const parseIdList = value => {
   try {
@@ -482,9 +517,31 @@ function cleanState(state) {
           id, dogId: text(event.dogId, 80) || null, description: text(event.description, 200),
           location: text(event.location, 200) || null, start: String(event.start),
           duration: Math.round(amount(event.duration, 60, 525600)), url: webUrl(event.url),
-          repeat: repeat === 'custom' && repeatDays < 1 ? 'none' : repeat, repeatDays: repeatDays >= 1 ? repeatDays : null
+          repeat: repeat === 'custom' && repeatDays < 1 ? 'none' : repeat, repeatDays: repeatDays >= 1 ? repeatDays : null,
+          until: repeat !== 'none' && /^\d{4}-\d{2}-\d{2}$/.test(String(event.until || '')) ? String(event.until) : null
         };
       }) : null,
+    // null when the browser sent no vet records (a page from before them), so stored records are kept.
+    vetRecords: Array.isArray(state.vetRecords) ? uniqueById(state.vetRecords)
+      .filter(([, record]) => text(record.dogId, 80) && /^\d{4}-\d{2}-\d{2}$/.test(String(record.date || '')))
+      .map(([id, record]) => ({
+        id, dogId: text(record.dogId, 80), date: String(record.date), clinic: text(record.clinic, 200) || null,
+        notes: text(record.notes, 4000) || null,
+        findings: (Array.isArray(record.findings) ? record.findings : []).map(finding => text(finding, 300)).filter(Boolean).slice(0, 50),
+        treatments: (Array.isArray(record.treatments) ? record.treatments : [])
+          .filter(treatment => treatment && text(treatment.name, 200)).slice(0, 30)
+          .map((treatment, index) => {
+            const repeat = ['daily', 'weekly', 'custom'].includes(treatment.repeat) ? treatment.repeat : 'none';
+            const repeatDays = repeat === 'custom' ? Math.round(amount(treatment.repeatDays, 0, 3650)) : 0;
+            const start = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(String(treatment.start || '')) ? String(treatment.start) : '';
+            return {
+              id: text(treatment.id, 80) || `treatment-${index + 1}`, name: text(treatment.name, 200), details: text(treatment.details, 300),
+              start, repeat: repeat === 'custom' && repeatDays < 1 ? 'none' : repeat, repeatDays: repeatDays >= 1 ? repeatDays : '',
+              until: repeat !== 'none' && /^\d{4}-\d{2}-\d{2}$/.test(String(treatment.until || '')) ? String(treatment.until) : '',
+              eventId: text(treatment.eventId, 80)
+            };
+          })
+      })) : null,
     selectedDog: text(state.selectedDog, 255),
     autoSync: state.autoSync === true,
     extraFiber: Array.isArray(state.extraFiber)
@@ -589,11 +646,26 @@ export async function replaceState(dogHouseId, rawState, baseRevision = null) {
       await connection.query('DELETE FROM calendar_events WHERE dog_house_id = ?', [dogHouseId]);
       for (const event of state.events) {
         await connection.query(
-          `INSERT INTO calendar_events (\`id\`, \`dog_house_id\`, \`dog_id\`, \`description\`, \`location\`, \`starts_at\`, \`duration_minutes\`, \`url\`, \`repeat_kind\`, \`repeat_days\`, \`reminder_kind\`, \`reminder_days\`)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [event.id, dogHouseId, event.dogId, event.description, event.location, event.start, event.duration, event.url, event.repeat, event.repeatDays, event.reminder, event.reminderDays]
+          `INSERT INTO calendar_events (\`id\`, \`dog_house_id\`, \`dog_id\`, \`description\`, \`location\`, \`starts_at\`, \`duration_minutes\`, \`url\`, \`repeat_kind\`, \`repeat_days\`, \`reminder_kind\`, \`reminder_days\`, \`repeat_until\`)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [event.id, dogHouseId, event.dogId, event.description, event.location, event.start, event.duration, event.url, event.repeat, event.repeatDays, event.reminder, event.reminderDays, event.until]
         );
       }
+    }
+
+    if (state.vetRecords) {
+      await connection.query('DELETE FROM vet_records WHERE dog_house_id = ?', [dogHouseId]);
+      for (const record of state.vetRecords) {
+        await connection.query(
+          `INSERT INTO vet_records (id, dog_house_id, dog_id, visit_date, clinic, findings, treatments, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [record.id, dogHouseId, record.dogId, record.date, record.clinic, JSON.stringify(record.findings), JSON.stringify(record.treatments), record.notes]
+        );
+      }
+      await connection.query(
+        'DELETE FROM vet_attachments WHERE dog_house_id = ? AND record_id NOT IN (SELECT id FROM vet_records WHERE dog_house_id = ?)',
+        [dogHouseId, dogHouseId]
+      );
     }
 
     if (state.selectedDog) {
@@ -690,7 +762,7 @@ export async function readState(dogHouseId) {
   const connection = await getConnection();
   try {
     const house = [dogHouseId];
-    const [dogs, foods, mealRows, plans, planRows, settingRows, weightRows, eventRows] = await Promise.all([
+    const [dogs, foods, mealRows, plans, planRows, settingRows, weightRows, eventRows, vetRows, vetFileRows] = await Promise.all([
       connection.query('SELECT * FROM dogs WHERE dog_house_id = ? ORDER BY name', house),
       connection.query('SELECT * FROM foods WHERE dog_house_id = ? ORDER BY name', house),
       connection.query('SELECT * FROM meal_items WHERE dog_house_id = ? ORDER BY dog_id, position', house),
@@ -699,7 +771,9 @@ export async function readState(dogHouseId) {
       connection.query('SELECT setting_key, setting_value FROM app_settings WHERE setting_key IN (?, ?, ?, ?, ?)',
         ['selectedDog', 'autoSync', 'extraFiber', 'hasApplicationState', 'stateRevision'].map(key => houseKey(dogHouseId, key))),
       connection.query('SELECT * FROM weight_history WHERE dog_house_id = ? ORDER BY recorded_at', house),
-      connection.query('SELECT * FROM calendar_events WHERE dog_house_id = ? ORDER BY `starts_at`', house)
+      connection.query('SELECT * FROM calendar_events WHERE dog_house_id = ? ORDER BY `starts_at`', house),
+      connection.query('SELECT * FROM vet_records WHERE dog_house_id = ? ORDER BY visit_date', house),
+      connection.query('SELECT id, record_id, file_name, mime_type, size_bytes, uploaded_at FROM vet_attachments WHERE dog_house_id = ? ORDER BY uploaded_at', house)
     ]);
     // Setting keys without the "<dog house id>:" prefix.
     const settings = settingRows.map(row => ({ ...row, setting_key: row.setting_key.slice(dogHouseId.length + 1) }));
@@ -736,7 +810,16 @@ export async function readState(dogHouseId) {
         id: row.id, dogId: row.dog_id || '', description: row.description, location: row.location || '',
         start: row.starts_at, duration: Number(row.duration_minutes) || 0, url: row.url || '',
         repeat: row.repeat_kind || 'none', repeatDays: row.repeat_days === null || row.repeat_days === undefined ? '' : Number(row.repeat_days),
-        reminder: row.reminder_kind || '', reminderDays: row.reminder_days === null || row.reminder_days === undefined ? '' : Number(row.reminder_days)
+        reminder: row.reminder_kind || '', reminderDays: row.reminder_days === null || row.reminder_days === undefined ? '' : Number(row.reminder_days),
+        until: row.repeat_until || ''
+      })),
+      vetRecords: vetRows.map(row => ({
+        id: row.id, dogId: row.dog_id, date: row.visit_date, clinic: row.clinic || '', notes: row.notes || '',
+        findings: parseJsonList(row.findings), treatments: parseJsonList(row.treatments),
+        attachments: vetFileRows.filter(file => file.record_id === row.id).map(file => ({
+          id: file.id, name: file.file_name, type: file.mime_type, size: Number(file.size_bytes),
+          uploadedAt: new Date(file.uploaded_at).toISOString()
+        }))
       })),
       selectedDog: settings.find(setting => setting.setting_key === 'selectedDog')?.setting_value || '',
       autoSync: settings.find(setting => setting.setting_key === 'autoSync')?.setting_value === '1',
