@@ -906,8 +906,9 @@ export async function readDatabaseDiagnostics() {
         rowCount: Number(rowCount),
         columns: columns.map(column => column.columnName),
         rows: rows.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => {
-          // Password hashes and session tokens are never shown, not even on this local page.
+          // Password hashes, session tokens and secrets are never shown, not even to an administrator.
           if (key === 'password_hash' || key === 'token_hash') return [key, '(hidden)'];
+          if (key === 'setting_value' && /secret/i.test(row.setting_key)) return [key, '(hidden)'];
           if ((key === 'image' || key === 'photo') && typeof value === 'string' && value.startsWith('data:image/')) {
             return [key, {
               type: 'image',

@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { isIP } from 'node:net';
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -110,18 +111,31 @@ function readRequestJson(request, maxBytes = maxBodyBytes) {
 // it along with their requests); it is marked Secure when DoggyFeed is reached over https.
 const SESSION_COOKIE = 'doggyfeed_session';
 
-function sessionToken(request) {
+// Kept after signing out: it only tells the sign-in limits that this browser signed in as this username before.
+const BROWSER_COOKIE = 'doggyfeed_browser';
+const BROWSER_COOKIE_DAYS = 365;
+
+function readCookie(request, cookieName) {
   for (const part of String(request.headers.cookie || '').split(';')) {
     const [name, ...value] = part.trim().split('=');
-    if (name === SESSION_COOKIE) return decodeURIComponent(value.join('='));
+    if (name !== cookieName) continue;
+    try {
+      return decodeURIComponent(value.join('='));
+    } catch {
+      return '';
+    }
   }
   return '';
 }
 
-function sessionCookie(request, token, maxAgeSeconds) {
+const sessionToken = request => readCookie(request, SESSION_COOKIE);
+
+function cookie(request, name, value, maxAgeSeconds) {
   const secure = request.socket.encrypted || String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
-  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`;
+  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`;
 }
+
+const sessionCookie = (request, token, maxAgeSeconds) => cookie(request, SESSION_COOKIE, token, maxAgeSeconds);
 
 // The signed-in user and their dog house, or null after answering 401 (the page then shows the sign-in screen).
 async function requireSession(request, response) {
@@ -131,12 +145,15 @@ async function requireSession(request, response) {
 }
 
 // The browser's network address, for sign-in and sign-up limits. Behind a reverse proxy every request comes from the
-// proxy, so with DOGGYFEED_TRUST_PROXY=1 the first address in X-Forwarded-For is used instead. Only set it when a
-// proxy you control always sets that header, as browsers could otherwise send any address in it.
+// proxy, so DOGGYFEED_TRUST_PROXY gives the number of proxies in front of DoggyFeed, each of which must add the address
+// it was reached from to X-Forwarded-For. The address is counted from the end of that list: whatever a browser puts in
+// the header itself ends up further to the front and is never used.
+const trustedProxies = Math.max(0, Math.floor(Number(process.env.DOGGYFEED_TRUST_PROXY)) || 0);
 function clientAddress(request) {
-  if (process.env.DOGGYFEED_TRUST_PROXY === '1') {
-    const forwarded = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (forwarded) return forwarded;
+  if (trustedProxies) {
+    const forwarded = String(request.headers['x-forwarded-for'] || '').split(',').map(address => address.trim());
+    const address = forwarded.at(-trustedProxies);
+    if (address && isIP(address)) return address;
   }
   return request.socket.remoteAddress || 'unknown';
 }
@@ -173,17 +190,49 @@ function isValidState(state) {
     Array.isArray(state.savedPlans);
 }
 
-const server = http.createServer(async (request, response) => {
-  const pathname = new URL(request.url, 'http://localhost').pathname;
+// Diagnostics show the data of every dog house, so they need a signed-in administrator. The network address cannot decide
+// this: behind a proxy on the same computer every request comes from the local address. For a computer without such a
+// proxy, DOGGYFEED_LOCAL_DIAGNOSTICS=1 also opens them there without signing in, for example while MariaDB is down.
+async function mayReadDiagnostics(request) {
+  if (process.env.DOGGYFEED_LOCAL_DIAGNOSTICS === '1' && isLoopbackRequest(request) && !request.headers['x-forwarded-for']) return true;
+  return Boolean((await housesModule.readSession(sessionToken(request)))?.user.isAdmin);
+}
+
+// An error nothing else caught answers this one request; without this it would stop the whole server.
+const server = http.createServer((request, response) => {
+  handleRequest(request, response).catch(error => {
+    if (error instanceof URIError) error.statusCode = 400;
+    if (response.headersSent) response.destroy();
+    else sendJson(response, error.statusCode || 500, { error: error.statusCode === 400 ? 'This address is not valid.' : 'The request failed.' });
+    if (error.statusCode !== 400) console.error('Request failed:', error);
+  });
+});
+
+async function handleRequest(request, response) {
+  let pathname;
+  try {
+    pathname = new URL(request.url, 'http://localhost').pathname;
+  } catch {
+    sendJson(response, 400, { error: 'This address is not valid.' });
+    return;
+  }
   response.setHeader('X-Content-Type-Options', 'nosniff');
   response.setHeader('Referrer-Policy', 'no-referrer');
 
-  if ((pathname === '/diagnostics' || pathname === '/api/diagnostics' || pathname === '/api/diagnostics/errors') && !isLoopbackRequest(request)) {
-    sendJson(response, 403, { error: 'Database diagnostics are available only from this computer.' });
-    return;
+  if (pathname === '/diagnostics' || pathname === '/api/diagnostics' || pathname === '/api/diagnostics/errors') {
+    let allowed;
+    try {
+      allowed = await mayReadDiagnostics(request);
+    } catch (error) {
+      sendRouteError(request, response, error, 'Unable to check the sign-in');
+      return;
+    }
+    if (!allowed) {
+      sendJson(response, 403, { error: 'Sign in as an administrator to see the database diagnostics.' });
+      return;
+    }
   }
 
-  // The error log does not need the database, so it stays readable when MariaDB is failing.
   if (pathname === '/api/diagnostics/errors' && request.method === 'GET') {
     try {
       const [errors, saves] = await Promise.all([readErrors(), readSaves()]);
@@ -341,7 +390,8 @@ const server = http.createServer(async (request, response) => {
         // Sign-in: hard limits on failed sign-ins, a honeypot and a timing check. A wrong username and a wrong
         // password get the same answer after the same password hashing, so no answer shows which usernames exist.
         const username = housesModule.normalUsername(body?.username);
-        const wait = formGuard.signInWaitSeconds(address, username);
+        const browser = formGuard.knownBrowser(readCookie(request, BROWSER_COOKIE), username);
+        const wait = formGuard.signInWaitSeconds(address, username, browser);
         if (wait) {
           response.setHeader('Retry-After', String(wait));
           sendJson(response, 429, { error: `Too many failed sign-ins. Try again in ${waitText(wait)}.` });
@@ -350,25 +400,30 @@ const server = http.createServer(async (request, response) => {
         // Honeypot filled in: answer like a wrong password, so the bot learns nothing.
         if (formGuard.honeypotFilled(body)) {
           console.log(`Sign-in refused: the hidden honeypot field was filled in (from ${address}).`);
-          formGuard.noteFailedSignIn(address, username);
+          formGuard.noteFailedSignIn(address, username, browser);
           await pause();
           sendJson(response, 401, { error: 'The username or password is wrong.', formRefresh: true });
           return;
         }
         const problem = formGuard.formTokenProblem(body?.formToken, Date.now(), formGuard.SIGN_IN_MIN_SECONDS);
         if (problem) {
-          formGuard.noteFailedSignIn(address, username);
           sendJson(response, 400, formTokenAnswer(problem));
           return;
         }
         formGuard.useFormToken(body.formToken);
-        userId = await housesModule.checkSignIn(body?.username, body?.password);
+        const takeBack = formGuard.noteFailedSignIn(address, username, browser);
+        try {
+          userId = await housesModule.checkSignIn(body?.username, body?.password);
+        } catch (error) {
+          takeBack();
+          throw error;
+        }
         if (!userId) {
-          formGuard.noteFailedSignIn(address, username);
           sendJson(response, 401, { error: 'The username or password is wrong.', formRefresh: true });
           return;
         }
-        formGuard.noteSignedIn(address, username);
+        takeBack();
+        formGuard.noteSignedIn(address, username, browser);
       } else if (pathname === '/api/setup') {
         userId = await housesModule.setUpFirstUser(body || {});
       } else {
@@ -391,8 +446,12 @@ const server = http.createServer(async (request, response) => {
         console.log(`New dog house ${String(body.houseName || '').slice(0, 120)} created (from ${address}).`);
       }
       const token = await housesModule.startSession(userId);
-      response.setHeader('Set-Cookie', sessionCookie(request, token, housesModule.SESSION_DAYS * 86400));
-      sendJson(response, 200, { signedIn: true, ...await housesModule.readSession(token) });
+      const session = await housesModule.readSession(token);
+      response.setHeader('Set-Cookie', [
+        sessionCookie(request, token, housesModule.SESSION_DAYS * 86400),
+        cookie(request, BROWSER_COOKIE, formGuard.browserCookieValue(session.user.username), BROWSER_COOKIE_DAYS * 86400)
+      ]);
+      sendJson(response, 200, { signedIn: true, ...session });
     } catch (error) {
       sendRouteError(request, response, error, 'Unable to sign in');
     }
@@ -883,7 +942,7 @@ const server = http.createServer(async (request, response) => {
   }
 
   sendJson(response, 404, { error: 'Not found.' });
-});
+}
 
 const port = Number(process.env.PORT) || 3000;
 const host = process.env.HOST || '127.0.0.1';
@@ -892,6 +951,7 @@ async function startServer() {
   try {
     startupFingerprint = await serverCodeFingerprint();
     await initializeDatabase();
+    formGuard.setBrowserSecret(await housesModule.readBrowserSecret());
     await countriesModule.seedCountries().catch(async error => {
       console.error('Unable to fill the countries table:', error.message);
       await recordError('Unable to fill the countries table', error);

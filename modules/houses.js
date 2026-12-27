@@ -169,6 +169,27 @@ export async function checkSignIn(username, password) {
   return await passwordMatches(password, user.password_hash) ? user.id : null;
 }
 
+// The secret that signs the cookie of browsers that signed in before (see modules/form-guard.js). It is made once and
+// kept in the database, so those browsers stay known after a restart.
+export const BROWSER_SECRET_KEY = 'browserCookieSecret';
+export async function readBrowserSecret() {
+  const connection = await getConnection();
+  try {
+    const read = () => connection.query('SELECT setting_value FROM app_settings WHERE setting_key = ?', [BROWSER_SECRET_KEY]);
+    let [row] = await read();
+    if (!row) {
+      await connection.query(
+        'INSERT INTO app_settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = setting_value',
+        [BROWSER_SECRET_KEY, randomBytes(32).toString('base64url')]
+      );
+      [row] = await read();
+    }
+    return row.setting_value;
+  } finally {
+    connection.release();
+  }
+}
+
 export async function startSession(userId) {
   const token = randomBytes(32).toString('base64url');
   const connection = await getConnection();
