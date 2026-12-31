@@ -45,6 +45,8 @@ let startupFingerprint = '';
 const GUEST_REFUSED = 'Guests can only look at this dog house, not change it.';
 // The Welcome page's introduction animation in English, Czech and Polish.
 const INTRODUCTION_GIFS = new Set(['/doggyfeed-introduction.gif', '/doggyfeed-predstaveni.gif', '/doggyfeed-prezentacja.gif']);
+// The logo and the browser tab icons, kept beside index.html.
+const ICON_TYPES = new Map([['/doggyfeed-logo.svg', 'image/svg+xml'], ['/favicon.ico', 'image/x-icon'], ['/apple-touch-icon.png', 'image/png']]);
 
 // Returns the number of bytes sent. Larger answers (the app data carries the pictures) are gzip-compressed
 // when the browser accepts it.
@@ -314,6 +316,24 @@ async function handleRequest(request, response) {
     } catch (error) {
       if (error.code === 'ENOENT') sendJson(response, 404, { error: 'Not found.' });
       else sendRouteError(request, response, error, 'Unable to read the introduction animation');
+    }
+    return;
+  }
+
+  // The logo and icons, also shown before signing in.
+  if (ICON_TYPES.has(pathname) && request.method === 'GET') {
+    try {
+      const icon = await readFile(path.join(root, pathname.slice(1)));
+      response.writeHead(200, {
+        'Content-Type': ICON_TYPES.get(pathname),
+        'Content-Length': icon.length,
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      response.end(icon);
+    } catch (error) {
+      if (error.code === 'ENOENT') sendJson(response, 404, { error: 'Not found.' });
+      else sendRouteError(request, response, error, 'Unable to read the icon');
     }
     return;
   }
